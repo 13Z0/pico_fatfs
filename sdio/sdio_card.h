@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-// maximum number of blocks in one read command / one async write
+// maximum number of blocks in one read / write command
 #ifndef SDIO_MAX_BLOCKS
 #define SDIO_MAX_BLOCKS 64
 #endif
@@ -31,14 +31,13 @@ extern "C" {
 #define SDIO_BLOCK_SIZE 512
 
 typedef enum {
-    SDIO_BUSY = 1,              // async write in progress (sdio_write_blocks_poll)
     SDIO_OK = 0,
     SDIO_ERR_TIMEOUT = -1,      // no response, or transfer / busy not finished in time
     SDIO_ERR_CRC = -2,          // CRC error of response or read data
     SDIO_ERR_RESPONSE = -3,     // unexpected response or error bits in card status
     SDIO_ERR_WRITE = -4,        // write CRC status is not "accepted"
     SDIO_ERR_PARAM = -5,
-    SDIO_ERR_STATE = -6,        // not initialized, or async write in progress
+    SDIO_ERR_STATE = -6,        // not initialized
     SDIO_ERR_UNSUPPORTED = -7,  // card not supported
     SDIO_ERR_RESOURCE = -8      // PIO state machines / instruction memory or DMA channels not available
 } sdio_result_t;
@@ -116,13 +115,6 @@ int sdio_read_blocks(void* buf, uint32_t lba, uint32_t count);
 
 // write blocks (blocking), count is not limited
 int sdio_write_blocks(const void* buf, uint32_t lba, uint32_t count);
-
-// async write: count <= SDIO_MAX_BLOCKS, buf must be kept until finished
-//   sdio_write_blocks_start() calculates CRC, sends CMD24 / CMD25 and starts DMA
-//   sdio_write_blocks_poll() returns SDIO_BUSY while in progress, then the result
-//   (CMD12 is sent from poll for multiple blocks)
-int sdio_write_blocks_start(const void* buf, uint32_t lba, uint32_t count);
-int sdio_write_blocks_poll(void);
 
 // card status by CMD13 (R1)
 int sdio_get_card_status(uint32_t* status);

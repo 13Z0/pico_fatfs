@@ -26,7 +26,7 @@
 static const sdio_card_config_t SDIO_CONFIG = {pio0, 2, 3, 4, true, true};
 
 static constexpr uint32_t BUF_BLOCKS = SDIO_MAX_BLOCKS;
-static uint32_t _buf[2][BUF_BLOCKS * SDIO_BLOCK_SIZE / 4];
+static uint32_t _buf[BUF_BLOCKS * SDIO_BLOCK_SIZE / 4];
 
 static uint32_t _chunk_blocks = BUF_BLOCKS;
 static uint32_t _write_mbytes = 64;
@@ -108,7 +108,7 @@ static void _print_clock()
 static void _calibrate()
 {
     uint64_t t0 = time_us_64();
-    int rc = sdio_calibrate_rx_timing(_buf[0], 8);
+    int rc = sdio_calibrate_rx_timing(_buf, 8);
     uint64_t t1 = time_us_64();
     const uint8_t pass = sdio_get_rx_calib_pass();
     printf("rx timing calibration: %s (%lu ms), passed:", sdio_result_str(rc), (unsigned long)((t1 - t0) / 1000));
@@ -151,10 +151,10 @@ static void _init()
 
 static void _dump_sector0()
 {
-    int rc = sdio_read_blocks(_buf[0], 0, 1);
+    int rc = sdio_read_blocks(_buf, 0, 1);
     printf("read LBA 0: %s\n", sdio_result_str(rc));
     if (rc) return;
-    const uint8_t* b = (const uint8_t*)_buf[0];
+    const uint8_t* b = (const uint8_t*)_buf;
     for (int ofs = 0x1b0; ofs < 0x200; ofs += 16) {
         printf("%03x:", ofs);
         for (int j = 0; j < 16; j++) printf(" %02x", b[ofs + j]);
@@ -174,7 +174,7 @@ static void _scan_rx_timing()
             int ok = 0, crc = 0, other = 0;
             for (int t = 0; t < 20; t++) {
                 uint32_t st;
-                int rc = sdio_read_blocks(_buf[0], 0, 8);
+                int rc = sdio_read_blocks(_buf, 0, 8);
                 if (rc == SDIO_OK) rc = sdio_get_card_status(&st);
                 if (rc == SDIO_OK) ok++;
                 else if (rc == SDIO_ERR_CRC) crc++;
@@ -205,7 +205,7 @@ static void _read_bench()
     uint64_t t_start = time_us_64();
     for (uint32_t lba = 0; lba < total_blocks; lba += _chunk_blocks) {
         uint64_t t0 = time_us_64();
-        int rc = sdio_read_blocks(_buf[0], lba, _chunk_blocks);
+        int rc = sdio_read_blocks(_buf, lba, _chunk_blocks);
         lat.add((uint32_t)(time_us_64() - t0));
         if (rc) {
             if (errors < 5) {
@@ -248,30 +248,19 @@ static void _write_bench()
     }
     _seed = (uint32_t)time_us_64();
 
-    stat_t setup, lat;
-    setup.reset();
+    stat_t lat;
     lat.reset();
     int errors = 0;
     uint32_t worst_lba = 0;
-    _fill(_buf[0], lba_start, _chunk_blocks);
-    uint64_t t_start = time_us_64();
-    uint32_t k = 0;
-    for (uint32_t lba = lba_start; lba < lba_start + total_blocks; lba += _chunk_blocks, k++) {
-        uint32_t* buf = _buf[k & 1];
+    uint64_t elapsed = 0;  // time of the writes only (filling the buffer excluded)
+    for (uint32_t lba = lba_start; lba < lba_start + total_blocks; lba += _chunk_blocks) {
+        _fill(_buf, lba, _chunk_blocks);
         uint64_t t0 = time_us_64();
-        int rc = sdio_write_blocks_start(buf, lba, _chunk_blocks);
-        uint64_t t1 = time_us_64();
-        if (rc == SDIO_OK) {
-            // prepare next data while writing
-            if (lba + _chunk_blocks < lba_start + total_blocks) _fill(_buf[(k + 1) & 1], lba + _chunk_blocks, _chunk_blocks);
-            while ((rc = sdio_write_blocks_poll()) == SDIO_BUSY) {
-                tight_loop_contents();
-            }
-        }
-        uint64_t t2 = time_us_64();
-        setup.add((uint32_t)(t1 - t0));
-        if ((uint32_t)(t2 - t0) > lat.max) worst_lba = lba;
-        lat.add((uint32_t)(t2 - t0));
+        int rc = sdio_write_blocks(_buf, lba, _chunk_blocks);
+        const uint32_t t = (uint32_t)(time_us_64() - t0);
+        elapsed += t;
+        if (t > lat.max) worst_lba = lba;
+        lat.add(t);
         if (rc) {
             if (errors < 5) {
                 printf("  write error at LBA %lu: %s (last CMD%u)\n", (unsigned long)lba, sdio_result_str(rc), sdio_get_last_cmd());
@@ -280,22 +269,19 @@ static void _write_bench()
             }
             errors++;
             if (errors >= 20) break;
-            if (lba + _chunk_blocks < lba_start + total_blocks) _fill(_buf[(k + 1) & 1], lba + _chunk_blocks, _chunk_blocks);
         }
     }
-    uint64_t elapsed = time_us_64() - t_start;
     printf("write %lu MB (%lu blocks / command): %lu KB/s, errors %d\n", (unsigned long)_write_mbytes, (unsigned long)_chunk_blocks,
            (unsigned long)((uint64_t)_write_mbytes * 1024 * 1000000 / elapsed), errors);
-    setup.print("start (CPU blocked)");
-    lat.print("latency / command  ");
+    lat.print("latency / command");
     printf("  worst latency at LBA %lu\n", (unsigned long)worst_lba);
     lat.print_hist();
 
     // verify
     int mismatch = 0, rerr = 0;
-    t_start = time_us_64();
+    const uint64_t t_start = time_us_64();
     for (uint32_t lba = lba_start; lba < lba_start + total_blocks; lba += _chunk_blocks) {
-        int rc = sdio_read_blocks(_buf[0], lba, _chunk_blocks);
+        int rc = sdio_read_blocks(_buf, lba, _chunk_blocks);
         if (rc) {
             if (rerr < 5) {
                 printf("  read error at LBA %lu: %s\n", (unsigned long)lba, sdio_result_str(rc));
@@ -306,10 +292,10 @@ static void _write_bench()
         }
         for (uint32_t b = 0; b < _chunk_blocks; b++) {
             for (uint32_t i = 0; i < SDIO_BLOCK_SIZE / 4; i++) {
-                if (_buf[0][b * (SDIO_BLOCK_SIZE / 4) + i] != _pattern(lba + b, i)) {
+                if (_buf[b * (SDIO_BLOCK_SIZE / 4) + i] != _pattern(lba + b, i)) {
                     if (mismatch < 5) {
                         printf("  mismatch at LBA %lu word %lu: %08lx (exp %08lx)\n", (unsigned long)(lba + b), (unsigned long)i,
-                               (unsigned long)_buf[0][b * (SDIO_BLOCK_SIZE / 4) + i], (unsigned long)_pattern(lba + b, i));
+                               (unsigned long)_buf[b * (SDIO_BLOCK_SIZE / 4) + i], (unsigned long)_pattern(lba + b, i));
                     }
                     mismatch++;
                     break;

@@ -46,6 +46,8 @@
 #define WRITE_TIMEOUT_US     500000u    // between CRC status tokens
 #define CALIB_REPEATS        4u         // reads of each area for each rx timing setting
 
+#define WRITE_BUSY           1            // _write_poll(): write in progress
+
 #define R1_ERROR_MASK        0xfdf98008u  // error bits of card status (CARD_IS_LOCKED excluded)
 
 #define DATA_NIBBLES         (SDIO_BLOCK_SIZE * 2 + 16)   // data + CRC16 on 4 lines
@@ -842,7 +844,6 @@ const uint32_t* sdio_get_write_error_info(uint32_t* received, uint32_t* count)
 const char* sdio_result_str(int result)
 {
     switch (result) {
-        case SDIO_BUSY:            return "BUSY";
         case SDIO_OK:              return "OK";
         case SDIO_ERR_TIMEOUT:     return "TIMEOUT";
         case SDIO_ERR_CRC:         return "CRC";
@@ -951,7 +952,9 @@ int sdio_read_blocks(void* buf, uint32_t lba, uint32_t count)
     return SDIO_OK;
 }
 
-int sdio_write_blocks_start(const void* buf, uint32_t lba, uint32_t count)
+// start writing count (<= SDIO_MAX_BLOCKS) blocks: calculates CRC, sends CMD24 / CMD25 and starts DMA
+//   buf must be kept until _write_poll() returns other than WRITE_BUSY
+static int _write_start(const void* buf, uint32_t lba, uint32_t count)
 {
     if (!_card_ready || _wstate != WST_IDLE) return SDIO_ERR_STATE;
     if (((uintptr_t)buf & 3u) || count == 0 || count > SDIO_MAX_BLOCKS) return SDIO_ERR_PARAM;
@@ -1011,7 +1014,9 @@ int sdio_write_blocks_start(const void* buf, uint32_t lba, uint32_t count)
     return SDIO_OK;
 }
 
-int sdio_write_blocks_poll(void)
+// progress of the write started by _write_start(): WRITE_BUSY while in progress, then the result
+//   (CMD12 is sent from here for multiple blocks)
+static int _write_poll(void)
 {
     uint32_t r;
     if (_wstate == WST_IDLE) return SDIO_ERR_STATE;
@@ -1031,7 +1036,7 @@ int sdio_write_blocks_poll(void)
                 _w_result = SDIO_ERR_TIMEOUT;
                 goto abort;
             }
-            return SDIO_BUSY;
+            return WRITE_BUSY;
         }
         // all CRC status tokens and end marker (after busy of the last block) received
         if (_w_count == 1) {
@@ -1041,17 +1046,17 @@ int sdio_write_blocks_poll(void)
         _w_result = _cmd(12, 0, RESP_R1, &r);
         _w_t0 = time_us_64();
         _wstate = WST_STOP_BUSY;
-        return SDIO_BUSY;
+        return WRITE_BUSY;
     }
     // WST_STOP_BUSY
-    if (time_us_64() - _w_t0 < _busy_min_us) return SDIO_BUSY;
+    if (time_us_64() - _w_t0 < _busy_min_us) return WRITE_BUSY;
     if (!gpio_get(_cfg.pin_dat0)) {
         if (time_us_64() - _w_t0 > BUSY_TIMEOUT_US) {
             _err.data_timeout++;
             _wstate = WST_IDLE;
             return SDIO_ERR_TIMEOUT;
         }
-        return SDIO_BUSY;
+        return WRITE_BUSY;
     }
     _wstate = WST_IDLE;
     return _w_result;
@@ -1070,9 +1075,9 @@ int sdio_write_blocks(const void* buf, uint32_t lba, uint32_t count)
     const uint32_t* p = (const uint32_t*)buf;
     while (count > 0) {
         uint32_t n = count < SDIO_MAX_BLOCKS ? count : SDIO_MAX_BLOCKS;
-        int rc = sdio_write_blocks_start(p, lba, n);
+        int rc = _write_start(p, lba, n);
         if (rc) return rc;
-        while ((rc = sdio_write_blocks_poll()) == SDIO_BUSY) {
+        while ((rc = _write_poll()) == WRITE_BUSY) {
             tight_loop_contents();
         }
         if (rc) return rc;
