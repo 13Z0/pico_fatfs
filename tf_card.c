@@ -1,7 +1,6 @@
 #include "tf_card.h"
 
-#include "ff.h"
-#include "diskio.h"
+#include "diskio_internal.h"
 #include "pio_spi.h"
 
 #include "pico/stdlib.h"
@@ -19,6 +18,10 @@ static pico_fatfs_spi_config_t _config = {
     PIN_SPI0_MOSI_DEFAULT,
     true
 };
+static pico_fatfs_spi_config_t _config_req;  // as given to pico_fatfs_set_spi_config() (clk_slow / clk_fast not updated)
+static bool _config_req_set = false;
+static pico_fatfs_spi_config_t _config_active;  // configuration of the initialized SPI (valid if _spi_hw_ready)
+static bool _spi_hw_ready = false;  // SPI peripheral or SPI PIO initialized
 
 /*--------------------------------------------------------------------------
 
@@ -100,6 +103,13 @@ static io_rw_32* _reg_clkdiv = NULL;
 static io_rw_32  _pio_clkdiv_slow = 4096 << 16;
 static io_rw_32  _pio_clkdiv_fast =  256 << 16;
 #define PIO_CLKDIV_LIMIT (0x00018000)  // fractional div x1.5 (6 system clock syscles per 1 SCK cycle)
+/* SPI PIO resources: the state machine is claimed and the program is loaded once, until released */
+static bool     _pio_loaded = false;
+static PIO      _pio_loaded_pio;
+static uint     _pio_loaded_sm;
+static uint     _pio_loaded_offset;
+static uint     _pio_loaded_gpio_base;
+static uint32_t _pio_loaded_bypass_mask;  // input_sync_bypass bit of MISO (relative to the GPIO base)
 
 static inline uint32_t _millis(void)
 {
@@ -150,9 +160,45 @@ static void CS_LOW(void)
     cs_select(_config.pin_cs);
 }
 
-/* Initialize for SPI PIO */
-static void pico_fatfs_init_spi_pio(void)
+/* Release SPI PIO state machine and program */
+static void _release_spi_pio(void)
 {
+    if (!_pio_loaded) return;
+    pio_sm_set_enabled(_pio_loaded_pio, _pio_loaded_sm, false);
+    hw_clear_bits(&_pio_loaded_pio->input_sync_bypass, _pio_loaded_bypass_mask);
+    pio_remove_program(_pio_loaded_pio, &spi_cpha0_program, _pio_loaded_offset);
+    pio_sm_unclaim(_pio_loaded_pio, _pio_loaded_sm);
+    _pio_loaded = false;
+    _reg_clkdiv = NULL;
+}
+
+/* Initialize for SPI PIO (1: OK, 0: PIO resources not available or pins not visible from one PIO) */
+static bool pico_fatfs_init_spi_pio(void)
+{
+    PIO pio = _pio_spi.pio;
+    uint sm = _pio_spi.sm;
+
+    // a PIO sees 32 GPIOs from its GPIO base: 0 (GP0 - GP31) or 16 (GP16 - GP47, RP2350B only)
+    const uint lo = MIN(MIN(_config.pin_sck, _config.pin_mosi), _config.pin_miso);
+    const uint hi = MAX(MAX(_config.pin_sck, _config.pin_mosi), _config.pin_miso);
+    if (hi >= 32 && lo < 16) return false;
+    const uint gpio_base = (hi >= 32) ? 16 : 0;
+
+    if (_pio_loaded && (_pio_loaded_pio != pio || _pio_loaded_sm != sm || _pio_loaded_gpio_base != gpio_base)) {
+        _release_spi_pio();
+    }
+    if (!_pio_loaded) {
+        // the GPIO base can only be changed while no program is loaded in the PIO
+        if (pio_get_gpio_base(pio) != gpio_base && pio_set_gpio_base(pio, gpio_base) != PICO_OK) return false;
+        if (pio_sm_is_claimed(pio, sm) || !pio_can_add_program(pio, &spi_cpha0_program)) return false;
+        pio_sm_claim(pio, sm);
+        _pio_loaded_offset = pio_add_program(pio, &spi_cpha0_program);
+        _pio_loaded_pio = pio;
+        _pio_loaded_sm = sm;
+        _pio_loaded_gpio_base = gpio_base;
+        _pio_loaded = true;
+    }
+
     gpio_set_dir(_config.pin_sck,  GPIO_OUT);
     gpio_set_dir(_config.pin_miso, GPIO_IN);
     gpio_set_dir(_config.pin_mosi, GPIO_OUT);
@@ -165,18 +211,33 @@ static void pico_fatfs_init_spi_pio(void)
 
     uint f_clk_sys = frequency_count_khz(CLOCKS_FC0_SRC_VALUE_CLK_SYS);
 
-    uint offset = pio_add_program(_pio_spi.pio, &spi_cpha0_program);
-    pio_spi_init(_pio_spi.pio, _pio_spi.sm, offset,
-        8,       // 8 bits per SPI frame
-        (float) f_clk_sys / (_config.clk_slow / KHZ) / 4,  // 4 PIO input clock cycles to generate one SPI clock cycle
-        false,   // CPHA = 0
-        false,   // CPOL = 0
-        _config.pin_sck,
-        _config.pin_mosi,
-        _config.pin_miso
-    );
+    // same as pio_spi_init() (spi.pio) with 8 bits, CPHA = 0, CPOL = 0, but also for pins GP32 and above
+    pio_sm_config c = spi_cpha0_program_get_default_config(_pio_loaded_offset);
+    sm_config_set_out_pins(&c, _config.pin_mosi, 1);
+    sm_config_set_in_pins(&c, _config.pin_miso);
+    sm_config_set_sideset_pins(&c, _config.pin_sck);
+    sm_config_set_out_shift(&c, false, true, 8);  // MSB-first, auto push/pull, 8 bits per SPI frame
+    sm_config_set_in_shift(&c, false, true, 8);
+    sm_config_set_clkdiv(&c, (float) f_clk_sys / (_config.clk_slow / KHZ) / 4);  // 4 PIO input clock cycles to generate one SPI clock cycle
+
+    // MOSI, SCK output are low, MISO is input
+    const uint64_t out_mask = (1ull << _config.pin_sck) | (1ull << _config.pin_mosi);
+    pio_sm_set_enabled(pio, sm, false);
+    pio_sm_set_pins_with_mask64(pio, sm, 0, out_mask);
+    pio_sm_set_pindirs_with_mask64(pio, sm, out_mask, out_mask | (1ull << _config.pin_miso));
+    pio_gpio_init(pio, _config.pin_mosi);
+    pio_gpio_init(pio, _config.pin_miso);
+    pio_gpio_init(pio, _config.pin_sck);
+    gpio_set_outover(_config.pin_sck, GPIO_OVERRIDE_NORMAL);
+    // SPI is synchronous, so bypass input synchroniser to reduce input delay.
+    _pio_loaded_bypass_mask = 1u << (_config.pin_miso - gpio_base);
+    hw_set_bits(&pio->input_sync_bypass, _pio_loaded_bypass_mask);
+
+    pio_sm_init(pio, sm, _pio_loaded_offset, &c);
+    pio_sm_set_enabled(pio, sm, true);
+
     // Get CLKDIV register and slow/fast settings
-    _reg_clkdiv      = &(_pio_spi.pio->sm[_pio_spi.sm].clkdiv);
+    _reg_clkdiv      = &(pio->sm[sm].clkdiv);
     _pio_clkdiv_slow = *_reg_clkdiv;
     _pio_clkdiv_fast = (io_rw_32) ((float) _pio_clkdiv_slow * _config.clk_slow / _config.clk_fast);
     _pio_clkdiv_fast &= 0xffffff00;
@@ -186,11 +247,48 @@ static void pico_fatfs_init_spi_pio(void)
 
     _config.clk_fast = (uint64_t) f_clk_sys * 1000 * 256 / (_pio_clkdiv_fast / 256)  / 4;
     _config.clk_slow = (uint64_t) f_clk_sys * 1000 * 256 / (_pio_clkdiv_slow / 256)  / 4;
+    return true;
 }
 
-/* Initialize SPI */
-void pico_fatfs_init_spi(void)
+static void _release_pin(uint pin)
 {
+    gpio_set_function(pin, GPIO_FUNC_NULL);
+    gpio_disable_pulls(pin);
+}
+
+/* Release SPI peripheral or SPI PIO, and pins */
+void spi_disk_deinit(void)
+{
+    if (!_spi_hw_ready) return;
+    if (_config_active.spi_inst != NULL) {
+        spi_deinit(_config_active.spi_inst);
+    } else {
+        _release_spi_pio();
+    }
+    _release_pin(_config_active.pin_miso);
+    _release_pin(_config_active.pin_cs);
+    _release_pin(_config_active.pin_sck);
+    _release_pin(_config_active.pin_mosi);
+    _spi_hw_ready = false;
+    Stat = STA_NOINIT;
+}
+
+bool spi_disk_is_pio(void)
+{
+    return _config.spi_inst == NULL;
+}
+
+/* Initialize SPI (1: OK, 0: failed) */
+static bool pico_fatfs_init_spi(void)
+{
+    /* release the previous initialization if the pins or the interface are changed */
+    if (_spi_hw_ready &&
+        (_config_active.spi_inst != _config.spi_inst ||
+         _config_active.pin_miso != _config.pin_miso || _config_active.pin_cs != _config.pin_cs ||
+         _config_active.pin_sck != _config.pin_sck || _config_active.pin_mosi != _config.pin_mosi)) {
+        spi_disk_deinit();
+    }
+
     /* GPIO pin configuration */
     /* pull up of MISO is MUST (internal pull up or 10Kohm external pull up is recommended) */
     /* Set drive strength and slew rate if needed to meet wire condition */
@@ -224,9 +322,19 @@ void pico_fatfs_init_spi(void)
 
     // Jump to PIO SPI if spi_inst is NULL
     if (_config.spi_inst == NULL) {
-        pico_fatfs_init_spi_pio();
-        return;
+        if (!pico_fatfs_init_spi_pio()) {
+            _release_pin(_config.pin_miso);
+            _release_pin(_config.pin_cs);
+            _release_pin(_config.pin_sck);
+            _release_pin(_config.pin_mosi);
+            _spi_hw_ready = false;
+            return false;
+        }
+        _config_active = _config;
+        _spi_hw_ready = true;
+        return true;
     }
+    _release_spi_pio();  // in case SPI PIO was used before
 
     gpio_set_function(_config.pin_sck,  GPIO_FUNC_SPI);
     gpio_set_function(_config.pin_miso, GPIO_FUNC_SPI);
@@ -250,6 +358,10 @@ void pico_fatfs_init_spi(void)
     _config.clk_fast = spi_get_baudrate(_config.spi_inst);
     FCLK_SLOW();
     _config.clk_slow = spi_get_baudrate(_config.spi_inst);
+
+    _config_active = _config;
+    _spi_hw_ready = true;
+    return true;
 }
 
 /* Exchange a byte */
@@ -422,7 +534,7 @@ BYTE send_cmd (     /* Return value: R1 resp (bit7==1:Failed to send) */
 /* Initialize disk drive                                                 */
 /*-----------------------------------------------------------------------*/
 
-DSTATUS disk_initialize (
+DSTATUS spi_disk_initialize (
     BYTE drv        /* Physical drive number (0) */
 )
 {
@@ -432,7 +544,10 @@ DSTATUS disk_initialize (
 
 
     if (drv) return STA_NOINIT;         /* Supports only drive 0 */
-    pico_fatfs_init_spi();              /* Initialize SPI */
+    if (!pico_fatfs_init_spi()) {       /* Initialize SPI */
+        Stat = STA_NOINIT;
+        return Stat;
+    }
     sleep_ms(10);
 
     if (Stat & STA_NODISK) return Stat; /* Is card existing in the soket? */
@@ -482,7 +597,7 @@ DSTATUS disk_initialize (
 /* Get disk status                                                       */
 /*-----------------------------------------------------------------------*/
 
-DSTATUS disk_status (
+DSTATUS spi_disk_status (
     BYTE drv        /* Physical drive number (0) */
 )
 {
@@ -497,7 +612,7 @@ DSTATUS disk_status (
 /* Read sector(s)                                                        */
 /*-----------------------------------------------------------------------*/
 
-DRESULT disk_read (
+DRESULT spi_disk_read (
     BYTE drv,       /* Physical drive number (0) */
     BYTE* buff,     /* Pointer to the data buffer to store read data */
     LBA_t sector,   /* Start sector number (LBA) */
@@ -530,15 +645,6 @@ DRESULT disk_read (
 }
 
 
-
-#if !FF_FS_READONLY && !FF_FS_NORTC
-/* get the current time */
-__attribute__((weak))
-DWORD get_fattime (void)
-{
-    return 0;
-}
-#endif
 
 #if FF_FS_READONLY == 0
 /* Transmit multiple byte */
@@ -584,7 +690,7 @@ int xmit_datablock (    /* 1:OK, 0:Error */
 /* Write sector(s)                                                       */
 /*-----------------------------------------------------------------------*/
 
-DRESULT disk_write (
+DRESULT spi_disk_write (
     BYTE drv,           /* Physical drive number (0) */
     const BYTE* buff,   /* Ponter to the data to write */
     LBA_t sector,       /* Start sector number (LBA) */
@@ -626,7 +732,7 @@ DRESULT disk_write (
 /* Miscellaneous drive controls other than data read/write               */
 /*-----------------------------------------------------------------------*/
 
-DRESULT disk_ioctl (
+DRESULT spi_disk_ioctl (
     BYTE drv,       /* Physical drive number (0) */
     BYTE cmd,       /* Control command code */
     void* buff      /* Pointer to the conrtol data */
@@ -685,7 +791,7 @@ DRESULT disk_ioctl (
 
     case CTRL_TRIM :    /* Erase a block of sectors (used when _USE_ERASE == 1) */
         if (!(CardType & CT_SDC)) break;                /* Check if the card is SDC */
-        if (disk_ioctl(drv, MMC_GET_CSD, csd)) break;   /* Get CSD */
+        if (spi_disk_ioctl(drv, MMC_GET_CSD, csd)) break;   /* Get CSD */
         if (!(csd[0] >> 6) && !(csd[10] & 0x40)) break; /* Check if sector erase can be applied to the card */
         dp = buff; st = dp[0]; ed = dp[1];              /* Load sector block */
         if (!(CardType & CT_BLOCK)) {
@@ -705,8 +811,10 @@ DRESULT disk_ioctl (
     return res;
 }
 
-bool pico_fatfs_set_config(pico_fatfs_spi_config_t* config)
+bool pico_fatfs_set_spi_config(const pico_fatfs_spi_config_t* config)
 {
+    _config_req = *config;
+    _config_req_set = true;
     _config = *config;
 
     if (_config.spi_inst == NULL) {
@@ -747,6 +855,29 @@ bool pico_fatfs_set_config(pico_fatfs_spi_config_t* config)
     return true;
 }
 
+bool pico_fatfs_set_config(const pico_fatfs_spi_config_t* config)
+{
+    return pico_fatfs_set_spi_config(config);
+}
+
+void pico_fatfs_get_spi_config(pico_fatfs_spi_config_t* config)
+{
+    if (_config_req_set) {
+        *config = _config_req;
+    } else {
+        *config = (pico_fatfs_spi_config_t) {
+            spi0,
+            CLK_SLOW_DEFAULT,
+            CLK_FAST_DEFAULT,
+            PIN_SPI0_MISO_DEFAULT,
+            PIN_SPI0_CS_DEFAULT,
+            PIN_SPI0_SCK_DEFAULT,
+            PIN_SPI0_MOSI_DEFAULT,
+            true
+        };
+    }
+}
+
 void pico_fatfs_config_spi_pio(PIO pio, uint sm)
 {
     _pio_spi.pio = pio;
@@ -755,6 +886,8 @@ void pico_fatfs_config_spi_pio(PIO pio, uint sm)
 
 int pico_fatfs_reboot_spi(void)
 {
+    if (!_spi_hw_ready) return 0;  // SPI not initialized (e.g. SDIO in use)
+
     // Send 32 cycles of CS low
     FCLK_SLOW();
     CS_HIGH();

@@ -15,6 +15,9 @@ using namespace std;
 
 #include "tf_card.h"
 #include "ff.h"
+#if PICO_FATFS_SDIO
+#include "sdio_card.h"
+#endif
 
 const uint32_t PIN_LED = 25;  // only for Pico
 bool _picoW = false;
@@ -126,7 +129,30 @@ static void flush_stream(stringstream& ss)
     ss.str("");
 }
 
-int benchmark(pico_fatfs_spi_config_t config)
+#if PICO_FATFS_SDIO
+static const char* _mode_str(pico_fatfs_if_t mode)
+{
+    switch (mode) {
+        case PICO_FATFS_IF_SPI:  return "SPI";
+        case PICO_FATFS_IF_SDIO: return "SDIO";
+        case PICO_FATFS_IF_AUTO: return "AUTO";
+        default:                 return "unknown";
+    }
+}
+
+static const char* _active_str(pico_fatfs_active_if_t active)
+{
+    switch (active) {
+        case PICO_FATFS_ACTIVE_SPI:     return "SPI";
+        case PICO_FATFS_ACTIVE_SPI_PIO: return "SPI PIO";
+        case PICO_FATFS_ACTIVE_SDIO:    return "SDIO";
+        default:                        return "none";
+    }
+}
+#endif
+
+// sdio_config: nullptr for SPI only
+static int _benchmark(pico_fatfs_spi_config_t config, const void* sdio_config, int mode)
 {
     pico_fatfs_spi_config_t _config = config;
 
@@ -174,6 +200,12 @@ int benchmark(pico_fatfs_spi_config_t config)
     while (uart_is_readable(uart0)) {
         uart_getc(uart0);
     }
+#if PICO_FATFS_SDIO
+    if (sdio_config != nullptr) {
+        cout << "Type any character to start (*: " << _mode_str((pico_fatfs_if_t) mode)
+             << ", s: SPI (auto select from SPI / SPI PIO), p: SPI PIO, d: SDIO)" << endl;
+    } else
+#endif
     cout << "Type any character to start (*: Auto select from SPI / SPI PIO, p: SPI PIO)" << endl;
     while (!uart_is_readable_within_us(uart0, 1000)) {};
 
@@ -183,6 +215,15 @@ int benchmark(pico_fatfs_spi_config_t config)
     if (chr == 'p') {
         _config.spi_inst = NULL;
     }
+#if PICO_FATFS_SDIO
+    if (sdio_config != nullptr) {
+        if (chr == 'p' || chr == 's') {
+            mode = PICO_FATFS_IF_SPI;
+        } else if (chr == 'd') {
+            mode = PICO_FATFS_IF_SDIO;
+        }
+    }
+#endif
 
     ss << "=====================" << endl;
     ss << "== pico_fatfs_test ==" << endl;
@@ -201,6 +242,19 @@ int benchmark(pico_fatfs_spi_config_t config)
     ss << "Configured clk_slow: " << fixed << setw(6) << setprecision(2)
        << pico_fatfs_get_clk_slow_freq() / 1e3 << " KHz, clk_fast: " << setw(5) << setprecision(2)
        << pico_fatfs_get_clk_fast_freq() / 1e6 << " MHz" << endl;
+#if PICO_FATFS_SDIO
+    if (sdio_config != nullptr) {
+        const pico_fatfs_sdio_config_t* sc = (const pico_fatfs_sdio_config_t*) sdio_config;
+        if (!pico_fatfs_set_sdio_config(sc)) {
+            cout << "SDIO configuration error" << endl;
+            _error_blink(1);
+        }
+        pico_fatfs_set_interface((pico_fatfs_if_t) mode);
+        ss << "SDIO pins: CLK GP" << sc->pin_clk << ", CMD GP" << sc->pin_cmd << ", DAT0-3 GP" << sc->pin_dat0
+           << "-" << sc->pin_dat0 + 3 << ", PIO" << PIO_NUM(sc->pio) << endl;
+        ss << "Interface mode: " << _mode_str((pico_fatfs_if_t) mode) << endl;
+    }
+#endif
     flush_stream(ss);
 
     for (int i = 0; i < 5; i++) {
@@ -213,6 +267,20 @@ int benchmark(pico_fatfs_spi_config_t config)
         cout << "mount error " << fr << endl;
         _error_blink(1);
     }
+#if PICO_FATFS_SDIO
+    const pico_fatfs_active_if_t active = pico_fatfs_get_active_interface();
+    if (sdio_config != nullptr) {
+        ss << "Active interface: " << _active_str(active) << endl;
+    }
+    if (active == PICO_FATFS_ACTIVE_SDIO) {
+        unsigned delay;
+        bool bypass;
+        sdio_get_rx_timing(&delay, &bypass);
+        ss << "Operation  clk: " << fixed << setw(5) << setprecision(2) << sdio_get_clock_hz() / 1e6 << " MHz ("
+           << (sdio_is_high_speed() ? "High Speed" : "Default Speed") << ", rx delay " << delay << ", bypass "
+           << (bypass ? 1 : 0) << ")" << endl;
+    } else
+#endif
     ss << "Operation  clk_slow: " << fixed << setw(6) << setprecision(2)
        << pico_fatfs_get_clk_slow_freq() / 1e3 << " KHz, clk_fast: " << setw(5) << setprecision(2)
        << pico_fatfs_get_clk_fast_freq() / 1e6 << " MHz" << endl;
@@ -409,7 +477,12 @@ int benchmark(pico_fatfs_spi_config_t config)
     
     if (response == 'y' || response == 'Y') {
         string pico_str = _picoW ? PICOW_STR : PICO_STR;
-        string filename = "benchmark_" + pico_str + (spi_configured ? "_SPI" : "_SPI_PIO") + ".log";
+#if PICO_FATFS_SDIO
+        const string if_str = (active == PICO_FATFS_ACTIVE_SDIO) ? "_SDIO" : (active == PICO_FATFS_ACTIVE_SPI) ? "_SPI" : "_SPI_PIO";
+#else
+        const string if_str = spi_configured ? "_SPI" : "_SPI_PIO";
+#endif
+        string filename = "benchmark_" + pico_str + if_str + ".log";
         
         cout << "Saving log to " << filename << "..." << endl;
         
@@ -438,3 +511,15 @@ int benchmark(pico_fatfs_spi_config_t config)
 
     return 0;
 }
+
+int benchmark(pico_fatfs_spi_config_t config)
+{
+    return _benchmark(config, nullptr, PICO_FATFS_IF_SPI);
+}
+
+#if PICO_FATFS_SDIO
+int benchmark(pico_fatfs_spi_config_t spi_config, pico_fatfs_sdio_config_t sdio_config, pico_fatfs_if_t mode)
+{
+    return _benchmark(spi_config, &sdio_config, mode);
+}
+#endif

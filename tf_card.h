@@ -4,6 +4,11 @@
 #include "hardware/pio.h"
 #include "hardware/spi.h"
 
+// defined to 1 by linking pico_fatfs_sdio (SDIO support)
+#ifndef PICO_FATFS_SDIO
+#define PICO_FATFS_SDIO 0
+#endif
+
 #define CLK_SLOW_DEFAULT     (100 * KHZ)
 #define CLK_FAST_DEFAULT     (50 * MHZ)
 // CLK_FAST: actually set to clk_peri (= 125.0 MHz) / N,
@@ -29,6 +34,22 @@
 #define SPI_PIO_DEFAULT_PIO (pio0)
 #define SPI_PIO_DEFAULT_SM  (0)
 
+#if PICO_FATFS_SDIO
+/*
+ * SDIO (4-bit SD bus by PIO + DMA) pin default assignment
+ *   DAT0 to DAT3 use 4 consecutive pins from pin_dat0 (GP4 - GP7 by default)
+ *   CLK and CMD can be any other pins
+ *   For a board wired for both SPI and SDIO, SPI uses GP2 (SCK = CLK), GP3 (MOSI = CMD),
+ *     GP4 (MISO = DAT0) and GP7 (CS = DAT3), set by pico_fatfs_load_auto_default()
+ */
+#define PIN_SDIO_CLK_DEFAULT     2
+#define PIN_SDIO_CMD_DEFAULT     3
+#define PIN_SDIO_DAT0_DEFAULT    4
+#define PIN_SPI0_CS_AUTO_DEFAULT 7
+
+#define SDIO_DEFAULT_PIO (pio0)  // shared with SPI PIO (never used at the same time)
+#endif
+
 typedef struct _pico_fatfs_spi_config_t {
     spi_inst_t* spi_inst;  // spi0 or spi1
     uint        clk_slow;
@@ -40,18 +61,66 @@ typedef struct _pico_fatfs_spi_config_t {
     bool        pullup;     // miso, mosi pins only
 } pico_fatfs_spi_config_t;
 
+#if PICO_FATFS_SDIO
+typedef struct _pico_fatfs_sdio_config_t {
+    PIO  pio;         // pio0, pio1 (or pio2 for rp2350): 3 state machines and 30 instructions are used
+    uint pin_clk;
+    uint pin_cmd;
+    uint pin_dat0;    // DAT0 to DAT3: pin_dat0 to pin_dat0 + 3
+    bool high_speed;  // switch to High Speed (up to 50 MHz) if the card supports it
+    bool pullup;      // cmd, dat0 to dat3 pins
+} pico_fatfs_sdio_config_t;
+#endif
+
+// card interface mode
+typedef enum {
+    PICO_FATFS_IF_SPI = 0,  // SPI only (default): SPI peripheral or SPI PIO, selected by pins
+#if PICO_FATFS_SDIO
+    PICO_FATFS_IF_SDIO,     // SDIO only
+    PICO_FATFS_IF_AUTO,     // SDIO, then SPI if SDIO fails (for a board wired for both)
+#endif
+} pico_fatfs_if_t;
+
+// interface actually in use
+typedef enum {
+    PICO_FATFS_ACTIVE_NONE = 0,  // not initialized or initialization failed
+    PICO_FATFS_ACTIVE_SPI,       // SPI peripheral
+    PICO_FATFS_ACTIVE_SPI_PIO,   // SPI PIO
+#if PICO_FATFS_SDIO
+    PICO_FATFS_ACTIVE_SDIO,      // SDIO
+#endif
+} pico_fatfs_active_if_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
-* Set configuration
+* Set SPI configuration
+* Call before f_mount() (also allowed after f_unmount() or a failed f_mount()).
 *
 * @param[in] config the pointer of pico_fatfs_spi_config_t to configure with
 *
 * @return true if configured for SPI, false if configured for PIO SPI
 */
-bool pico_fatfs_set_config(pico_fatfs_spi_config_t* config);
+bool pico_fatfs_set_spi_config(const pico_fatfs_spi_config_t* config);
+
+/**
+* Set SPI configuration (same as pico_fatfs_set_spi_config(), kept for compatibility)
+*
+* @param[in] config the pointer of pico_fatfs_spi_config_t to configure with
+*
+* @return true if configured for SPI, false if configured for PIO SPI
+*/
+bool pico_fatfs_set_config(const pico_fatfs_spi_config_t* config);
+
+/**
+* Get SPI configuration as given to pico_fatfs_set_spi_config() (or the default)
+* To change some items, get the configuration, modify it and set it again.
+*
+* @param[out] config the pointer of pico_fatfs_spi_config_t to store the configuration
+*/
+void pico_fatfs_get_spi_config(pico_fatfs_spi_config_t* config);
 
 /**
 * Configure SPI PIO
@@ -85,6 +154,57 @@ uint pico_fatfs_get_clk_slow_freq(void);
 * @return frequency in Hz
 */
 uint pico_fatfs_get_clk_fast_freq(void);
+
+/**
+* Set card interface mode
+* Call before f_mount() (also allowed after f_unmount() or a failed f_mount()).
+* PICO_FATFS_IF_AUTO needs pico_fatfs_set_sdio_config() or pico_fatfs_load_auto_default(), otherwise f_mount() fails.
+*
+* @param[in] mode PICO_FATFS_IF_SPI (default), PICO_FATFS_IF_SDIO or PICO_FATFS_IF_AUTO
+*/
+void pico_fatfs_set_interface(pico_fatfs_if_t mode);
+
+/**
+* Get card interface mode set by pico_fatfs_set_interface()
+*
+* @return the mode
+*/
+pico_fatfs_if_t pico_fatfs_get_interface(void);
+
+/**
+* Get the interface used by the last disk initialization (f_mount())
+*
+* @return PICO_FATFS_ACTIVE_NONE if not initialized or failed, otherwise the interface in use
+*/
+pico_fatfs_active_if_t pico_fatfs_get_active_interface(void);
+
+#if PICO_FATFS_SDIO
+/**
+* Set SDIO configuration
+* Call before f_mount() (also allowed after f_unmount() or a failed f_mount()).
+* Without this call, SDIO uses the default (pio0, CLK GP2, CMD GP3, DAT0 - DAT3 GP4 - GP7, High Speed, pull-ups).
+*
+* @param[in] config the pointer of pico_fatfs_sdio_config_t to configure with
+*
+* @return false if the configuration is invalid (not applied): pins overlapping, not existing,
+*         or not within GP0 - GP31 or GP16 - GP47
+*/
+bool pico_fatfs_set_sdio_config(const pico_fatfs_sdio_config_t* config);
+
+/**
+* Get SDIO configuration
+*
+* @param[out] config the pointer of pico_fatfs_sdio_config_t to store the configuration
+*/
+void pico_fatfs_get_sdio_config(pico_fatfs_sdio_config_t* config);
+
+/**
+* Load the default for a board wired for both SPI and SDIO
+* Sets the mode to PICO_FATFS_IF_AUTO, SPI to the default with CS GP7 and SDIO to the default.
+* Change items afterwards by pico_fatfs_get_xxx_config() / pico_fatfs_set_xxx_config() if needed.
+*/
+void pico_fatfs_load_auto_default(void);
+#endif
 
 #ifdef __cplusplus
 }
